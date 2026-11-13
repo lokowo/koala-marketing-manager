@@ -68,7 +68,7 @@ export async function POST(req: NextRequest) {
   // 不限 status：draft/published 均视为已存在。命中直接 409，不调用 LLM、不扣积分。
   const { data: existingArticle } = await db
     .from('blog_posts')
-    .select('id, slug, status')
+    .select('id, slug, status, title_zh')
     .eq('category', 'professor_spotlight')
     .eq('professor_id', professorId)
     .limit(1)
@@ -80,6 +80,7 @@ export async function POST(req: NextRequest) {
       postId: existingArticle.id,
       slug: existingArticle.slug,
       status: existingArticle.status,
+      title: existingArticle.title_zh,
     }, { status: 409 });
   }
 

@@ -403,12 +403,14 @@ function ProfessorSpotlightModal({ onClose, onGenerated }: { onClose: () => void
   const [step, setStep] = useState<ModalStep>('search');
   const [genStep, setGenStep] = useState('');
   const [error, setError] = useState('');
+  const [existingPost, setExistingPost] = useState<{ id: string; title: string; status: string } | null>(null);
   const [generatedTitle, setGeneratedTitle] = useState('');
   const [loadingRandom, setLoadingRandom] = useState(false);
   const debounceRef = useRef<NodeJS.Timeout | null>(null);
   const poolRef = useRef<Professor[]>([]);
 
   async function fetchRandomProf() {
+    setExistingPost(null);
     setLoadingRandom(true);
     try {
       if (poolRef.current.length === 0) {
@@ -444,6 +446,7 @@ function ProfessorSpotlightModal({ onClose, onGenerated }: { onClose: () => void
     setSelectedProf(null);
     setSearchCandidates([]);
     setError('');
+    setExistingPost(null);
 
     if (debounceRef.current) clearTimeout(debounceRef.current);
     if (value.trim().length < 2) {
@@ -471,11 +474,13 @@ function ProfessorSpotlightModal({ onClose, onGenerated }: { onClose: () => void
     setSearchQuery(prof.name || prof.name_en || '');
     setShowDropdown(false);
     setSearchCandidates([]);
+    setExistingPost(null);
   }
 
   async function handleWebSearch() {
     setStep('web-searching');
     setError('');
+    setExistingPost(null);
     try {
       const uniParam = universityHint.trim() ? `&university=${encodeURIComponent(universityHint.trim())}` : '';
       const res = await fetch(`/api/professors/auto-search?name=${encodeURIComponent(searchQuery)}${uniParam}`);
@@ -498,6 +503,7 @@ function ProfessorSpotlightModal({ onClose, onGenerated }: { onClose: () => void
     setStep('generating');
     setGenStep('正在录入教授到数据库...');
     setError('');
+    setExistingPost(null);
     try {
       let profId: string;
 
@@ -529,6 +535,7 @@ function ProfessorSpotlightModal({ onClose, onGenerated }: { onClose: () => void
     if (!selectedProf) return;
     setStep('generating');
     setError('');
+    setExistingPost(null);
     await generateArticle(selectedProf.id);
   }
 
@@ -543,11 +550,16 @@ function ProfessorSpotlightModal({ onClose, onGenerated }: { onClose: () => void
       });
       setGenStep('撰写文章 + 翻译 + SEO...');
       const data = await res.json();
+      if (res.status === 409 && data.code === 'ALREADY_EXISTS') {
+        setExistingPost({ id: data.postId, title: data.title || '', status: data.status });
+        setStep('search');
+        return;
+      }
       if (data.success) {
         setGeneratedTitle(data.title || '文章已生成');
         setStep('done');
       } else {
-        setError(data.details ? `${data.error}: ${data.details}` : (data.error || '生成失败'));
+        setError(data.details ? `${data.error}: ${data.details}` : (data.error || '生成失败，请稍后重试'));
         setStep('search');
       }
     } catch {
@@ -565,6 +577,33 @@ function ProfessorSpotlightModal({ onClose, onGenerated }: { onClose: () => void
         </div>
 
         {error && <p className="text-sm text-red-500 mb-3">{error}</p>}
+
+        {existingPost && (
+          <div className="mb-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-amber-800 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-200">
+            <p className="text-sm font-semibold">这位博导已经有推荐文章了，不会重复生成</p>
+            <p className="mt-1 text-sm">
+              {existingPost.title ? `《${existingPost.title}》· ` : ''}
+              {existingPost.status === 'published' ? '已发布'
+                : existingPost.status === 'draft' ? '草稿'
+                  : existingPost.status === 'scheduled' ? '定时发布'
+                    : existingPost.status}
+            </p>
+            <div className="mt-2 flex gap-2">
+              <Link
+                href={`/dashboard/koala/blog/edit?id=${existingPost.id}`}
+                className="rounded-lg border border-amber-400 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-600 dark:text-amber-200 dark:hover:bg-amber-900/50"
+              >
+                编辑文章
+              </Link>
+              <Link
+                href={`/dashboard/koala/blog/edit?id=${existingPost.id}&mode=preview`}
+                className="rounded-lg border border-amber-400 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-600 dark:text-amber-200 dark:hover:bg-amber-900/50"
+              >
+                预览
+              </Link>
+            </div>
+          </div>
+        )}
 
         {(step === 'search' || step === 'web-searching') && (
           <>
@@ -720,7 +759,7 @@ function ProfessorSpotlightModal({ onClose, onGenerated }: { onClose: () => void
               })}
             </div>
             <button
-              onClick={() => { setStep('search'); setSearchCandidates([]); setError(''); }}
+              onClick={() => { setStep('search'); setSearchCandidates([]); setError(''); setExistingPost(null); }}
               className="mt-3 text-sm text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300"
             >
               ← 返回重新搜索
