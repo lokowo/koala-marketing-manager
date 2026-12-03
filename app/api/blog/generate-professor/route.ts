@@ -25,6 +25,61 @@ function safeParseJSON(text: string): Record<string, unknown> {
   }
 }
 
+interface ParsedArticle {
+  titleZh: string;
+  excerptZh: string;
+  contentZh: string;
+  tags: string[];
+  metaOk: boolean;   // 元数据是否成功解析（false → 需 Haiku 修复元数据，但正文已保留）
+  rawMeta: string;   // 元数据原始文本（供 Haiku 修复；正文绝不进入此字段）
+}
+
+// 分段独立解析：先按 ---CONTENT--- 切分，正文直接取用，元数据解析失败绝不连坐正文。
+function parseArticleResponse(text: string): ParsedArticle {
+  const SEP = '---CONTENT---';
+  const idx = text.indexOf(SEP);
+
+  if (idx === -1) {
+    // 兼容旧格式：整体是一个 JSON（含 contentZh）。失败则正文无法从裸文本恢复，
+    // 交由后续"正文非空校验"拦截。
+    try {
+      const obj = safeParseJSON(text) as Record<string, unknown>;
+      return {
+        titleZh: String(obj.titleZh || ''),
+        excerptZh: String(obj.excerptZh || ''),
+        contentZh: String(obj.contentZh || ''),
+        tags: Array.isArray(obj.tags) ? (obj.tags as string[]) : [],
+        metaOk: true,
+        rawMeta: text,
+      };
+    } catch {
+      return { titleZh: '', excerptZh: '', contentZh: '', tags: [], metaOk: false, rawMeta: text };
+    }
+  }
+
+  // 新格式：正文是分隔符之后的裸 markdown，独立取用，不受元数据解析结果影响。
+  const metaPart = text.slice(0, idx);
+  const contentPart = text.slice(idx + SEP.length).trim();
+
+  try {
+    const meta = safeParseJSON(metaPart) as Record<string, unknown>;
+    return {
+      titleZh: String(meta.titleZh || ''),
+      excerptZh: String(meta.excerptZh || ''),
+      contentZh: contentPart,
+      tags: Array.isArray(meta.tags) ? (meta.tags as string[]) : [],
+      metaOk: true,
+      rawMeta: metaPart,
+    };
+  } catch {
+    // 元数据 JSON 非法（如含未转义裸引号）：正文已在 contentPart 中，绝不丢弃。
+    return {
+      titleZh: '', excerptZh: '', contentZh: contentPart, tags: [],
+      metaOk: false, rawMeta: metaPart,
+    };
+  }
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return Promise.race([
     promise,
@@ -307,11 +362,11 @@ Return JSON ONLY:
   }
 
   // Step 4: Generate Chinese article (Sonnet, with timeout)
-  let zhData: { titleZh: string; excerptZh: string; contentZh: string; tags: string[] };
+  let zhData: ParsedArticle;
   try {
     const zhResponse = await withTimeout(anthropic.messages.create({
       model: 'claude-sonnet-4-6',
-      max_tokens: 4096,
+      max_tokens: 16000,
       messages: [{ role: 'user', content: `请为以下教授撰写一篇800-1200字的中文教授推荐文章。
 
 PROFESSOR PROFILE:
@@ -358,29 +413,77 @@ ${grantsContext ? `GRANTS & FUNDING (${grants.length} total):\n${grantsContext}`
 - 如果某些信息无法确认，必须标注「⚠️ 此信息待确认」
 - 文末加一句引导：想了解更多？在 Koala PhD 查看 ${profName} 教授的完整档案
 
-返回JSON：{"titleZh": "中文标题", "excerptZh": "100字摘要", "contentZh": "正文markdown", "tags": ["标签1","标签2",...]}` }],
-      system: 'You MUST return ONLY valid JSON. All string values must use proper JSON escaping: use \\n for newlines, \\" for quotes inside strings. Do not use markdown code fences. Do not add any text before or after the JSON object.',
+请严格按以下格式返回，不要加任何代码围栏（不要 \`\`\`）：
+
+首先返回一行 JSON（只包含元数据，不含正文）：
+{"titleZh": "中文标题", "excerptZh": "100字摘要", "tags": ["标签1","标签2"]}
+
+然后另起一行，输出这一行分隔符：
+---CONTENT---
+
+然后输出正文 markdown 原文（不要转义、不要包在 JSON 里）。` }],
+      system: '第一行只返回元数据 JSON（titleZh、excerptZh、tags），使用正确的 JSON 转义。然后单独一行输出分隔符 ---CONTENT---，其后输出正文 markdown 原文（裸 markdown，不要转义、不要代码围栏、不要再包进 JSON）。只有第一行元数据是 JSON，正文是纯 markdown。',
     }), 120000, '教授中文文章生成');
 
     let zhText = '';
     for (const block of zhResponse.content) {
       if (block.type === 'text') { zhText = block.text; break; }
     }
+    const stopReason = zhResponse.stop_reason;
+    const outTokens = zhResponse.usage?.output_tokens;
+    console.log('[generate-professor] zh stop_reason:', stopReason, 'output_tokens:', outTokens, 'text_len:', zhText.length);
 
-    try {
-      zhData = safeParseJSON(zhText) as typeof zhData;
-    } catch {
-      const fixResponse = await withTimeout(anthropic.messages.create({
-        model: 'claude-haiku-4-5-20251001',
-        max_tokens: 6000,
-        messages: [{
-          role: 'user',
-          content: `The following text is malformed JSON. Fix it and return ONLY valid JSON with fields: titleZh (string), excerptZh (string), contentZh (string), tags (array of strings). Ensure all string values properly escape quotes and newlines.\n\n${zhText.slice(0, 8000)}`,
-        }],
-        system: 'Return ONLY valid JSON. No markdown, no explanation, no code fences.',
-      }), 30000, 'JSON修复');
-      const fixText = fixResponse.content[0].type === 'text' ? fixResponse.content[0].text : '';
-      zhData = safeParseJSON(fixText) as typeof zhData;
+    // 截断直接报错，不再把残缺内容丢给 Haiku 去"修复"（缺的正文修不回来）。
+    if (stopReason === 'max_tokens') {
+      console.error('[generate-professor] TRUNCATED by max_tokens — output_tokens:', outTokens);
+      return Response.json(
+        { error: '教授文章内容过长被截断，请重试', stop_reason: stopReason, output_tokens: outTokens },
+        { status: 500 },
+      );
+    }
+
+    // 分段解析：正文（分隔符之后的裸 markdown）永远优先保住，元数据解析失败不连坐正文。
+    zhData = parseArticleResponse(zhText);
+
+    // Haiku 修复路径收窄：仅在元数据解析失败时调用，只回填元数据字段，绝不覆盖正文。
+    if (!zhData.metaOk) {
+      console.warn('[generate-professor] metadata parse FAILED — invoking Haiku metadata fix (正文已保留), content_len:', zhData.contentZh.length);
+      try {
+        const fixResponse = await withTimeout(anthropic.messages.create({
+          model: 'claude-haiku-4-5-20251001',
+          max_tokens: 6000,
+          messages: [{
+            role: 'user',
+            content: `The following text is malformed JSON metadata for a professor profile article. Fix it and return ONLY valid JSON with fields: titleZh (string), excerptZh (string), tags (array of strings). Do NOT include the article body — only the metadata fields. Ensure all string values properly escape quotes.\n\n${zhData.rawMeta.slice(0, 8000)}`,
+          }],
+          system: 'Return ONLY valid JSON. No markdown, no explanation, no code fences.',
+        }), 30000, 'JSON修复');
+        const fixText = fixResponse.content[0].type === 'text' ? fixResponse.content[0].text : '';
+        const fixed = safeParseJSON(fixText) as Record<string, unknown>;
+        // 只回填元数据，正文保持原样（zhData.contentZh 不动）
+        zhData.titleZh = String(fixed.titleZh || zhData.titleZh || '');
+        zhData.excerptZh = String(fixed.excerptZh || zhData.excerptZh || '');
+        if (Array.isArray(fixed.tags)) zhData.tags = fixed.tags as string[];
+        console.log('[generate-professor] Haiku metadata fix SUCCEEDED — title_len:', zhData.titleZh.length, 'excerpt_len:', zhData.excerptZh.length, '正文保留 len:', zhData.contentZh.length);
+      } catch (fixErr) {
+        // 修复失败也绝不丢正文：元数据走下面的兜底逻辑。
+        console.error('[generate-professor] Haiku metadata fix FAILED:', (fixErr as Error).message, '— 正文保留 len:', zhData.contentZh.length);
+      }
+    }
+
+    // 元数据兜底（不阻断正文）：标题 / 摘要 / tags 缺失时补默认值。
+    if (!zhData.titleZh.trim()) zhData.titleZh = `${profName} · ${university}`;
+    if (!zhData.excerptZh.trim()) zhData.excerptZh = (zhData.contentZh || '').trim().slice(0, 100);
+    if (!Array.isArray(zhData.tags)) zhData.tags = [];
+
+    // 正文非空校验：正文为空（<200 字）才视为失败并返回 500。
+    const bodyLen = (zhData.contentZh || '').trim().length;
+    if (bodyLen < 200) {
+      console.error('[generate-professor] body too short — REJECTED, content_len:', bodyLen, 'stop_reason:', stopReason, 'output_tokens:', outTokens);
+      return Response.json(
+        { error: '教授文章正文生成失败或过短，请重试', content_len: bodyLen },
+        { status: 500 },
+      );
     }
   } catch (e) {
     console.error('[generate-professor] Chinese article failed:', (e as Error).message);
@@ -399,7 +502,7 @@ ${grantsContext ? `GRANTS & FUNDING (${grants.length} total):\n${grantsContext}`
     Promise.allSettled([
       anthropic.messages.create({
         model: 'claude-haiku-4-5-20251001',
-        max_tokens: 3000,
+        max_tokens: 8000,
         messages: [{ role: 'user', content: `Translate this Chinese professor profile article to English. Keep markdown format.\n\nTitle: ${zhData.titleZh}\nExcerpt: ${zhData.excerptZh}\nContent:\n${zhData.contentZh}\n\nReturn JSON: {"titleEn": "...", "excerptEn": "...", "contentEn": "..."}` }],
         system: 'Professional translator. Return valid JSON only, no markdown code blocks.',
       }),
