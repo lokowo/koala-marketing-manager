@@ -407,36 +407,40 @@ function ProfessorSpotlightModal({ onClose, onGenerated }: { onClose: () => void
   const [generatedTitle, setGeneratedTitle] = useState('');
   const [loadingRandom, setLoadingRandom] = useState(false);
   const debounceRef = useRef<NodeJS.Timeout | null>(null);
-  const poolRef = useRef<Professor[]>([]);
+  // Professors already shown in this popup session, so「换一个」doesn't repeat.
+  const shownIdsRef = useRef<string[]>([]);
 
-  async function fetchRandomProf() {
+  async function fetchRandomProf(retried = false) {
     setExistingPost(null);
+    setError('');
     setLoadingRandom(true);
     try {
-      if (poolRef.current.length === 0) {
-        const [profRes, blogRes] = await Promise.all([
-          fetch('/api/professors?limit=50&sortBy=opportunity_score'),
-          fetch('/api/blog?limit=50&category=professor_spotlight'),
-        ]);
-        const profData = await profRes.json();
-        const blogData = await blogRes.json();
-        const allProfs = profData.data || profData.professors || [];
-        const existingProfIds = new Set(
-          (blogData.posts || blogData.data || [])
-            .map((p: { professor_id?: string }) => p.professor_id)
-            .filter(Boolean)
-        );
-        poolRef.current = allProfs.filter((p: Professor) => !existingProfIds.has(p.id));
+      const excludeParam = shownIdsRef.current.length > 0
+        ? `?exclude=${encodeURIComponent(shownIdsRef.current.join(','))}`
+        : '';
+      const res = await fetch(`/api/blog/random-professor${excludeParam}`);
+      const data = await res.json();
+
+      if (data.reason === 'POOL_EXHAUSTED' || !data.professor) {
+        // Only this session's exclude list is used up — reset it and retry once.
+        if (shownIdsRef.current.length > 0 && !retried) {
+          shownIdsRef.current = [];
+          setLoadingRandom(false);
+          return fetchRandomProf(true);
+        }
+        setError('机会分前 200 名博导都已生成过文章，请手动搜索');
+        return;
       }
-      if (poolRef.current.length > 0) {
-        const idx = Math.floor(Math.random() * poolRef.current.length);
-        const prof = poolRef.current[idx];
-        setSelectedProf(prof);
-        setSearchQuery(prof.name || prof.name_en || '');
-        setShowDropdown(false);
-      }
+
+      const prof: Professor = data.professor;
+      shownIdsRef.current.push(prof.id);
+      setSelectedProf(prof);
+      setSearchQuery(prof.name || prof.name_en || '');
+      setShowDropdown(false);
     } catch { /* ignore */ }
-    setLoadingRandom(false);
+    finally {
+      setLoadingRandom(false);
+    }
   }
 
   useEffect(() => { fetchRandomProf(); }, []);
@@ -634,7 +638,7 @@ function ProfessorSpotlightModal({ onClose, onGenerated }: { onClose: () => void
                   className="flex-1 border border-gray-200 dark:border-gray-700 rounded-lg px-3 py-1.5 text-xs text-gray-600 dark:text-gray-400"
                 />
                 <button
-                  onClick={fetchRandomProf}
+                  onClick={() => fetchRandomProf()}
                   disabled={loadingRandom}
                   className="px-3 py-1.5 text-xs border border-amber-300 text-amber-700 rounded-lg hover:bg-amber-50 disabled:opacity-50 whitespace-nowrap"
                 >
@@ -681,7 +685,7 @@ function ProfessorSpotlightModal({ onClose, onGenerated }: { onClose: () => void
                     )}
                   </div>
                   <button
-                    onClick={fetchRandomProf}
+                    onClick={() => fetchRandomProf()}
                     disabled={loadingRandom}
                     className="text-xs text-amber-600 hover:text-amber-700 whitespace-nowrap ml-2"
                   >
